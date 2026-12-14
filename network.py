@@ -34,6 +34,7 @@ TEMPLATES = {
   'etc/postfix/main.cf.tmpl': 'etc/postfix/main.cf',
   'etc/resolv.conf.tmpl': 'etc/resolv.conf',
   'tmp/edgerouter.txt.tmpl': 'tmp/edgerouter.txt',
+  'tmp/mikrotik.rsc.tmpl': 'tmp/mikrotik.rsc',
   'var/www/html/index.html.tmpl': 'var/www/html/index.html',
   'var/www/html/style.css.tmpl': 'var/www/html/style.css',
 }
@@ -56,10 +57,11 @@ def define_flags() -> argparse.Namespace:
       help='the output root; where the files end up',
       metavar='DIR')
   parser.add_argument(
-      '--temp',
+      '-o', '--out', '--temp',
+      dest='out',
       type=str,
-      default='/tmp/network-%d' % os.getuid(),
-      help='the staging directory used for configurations',
+      default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out'),
+      help='the output directory used for generated configurations',
       metavar='DIR')
   parser.add_argument(
       '--time', '-s',
@@ -207,6 +209,10 @@ class Network(IPv4Network):
     return self.cfg.get('tags', [])
 
   @property
+  def dhcp_server(self) -> str:
+    return f"dhcp-{self.cfg['name'].lower()}"
+
+  @property
   def dynamic_start(self) -> IPv4Address:
     try:
       return self[self.cfg['dynamic']['start']]
@@ -346,10 +352,23 @@ def prepare_context(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, 
           hosts.append(extra_host)
       vlan_cfg['hosts'] = sorted(hosts, key=lambda x: x.get('ip'))
 
+  # Core zone record names emitted directly as A records (e.g. NS/MX targets)
+  # so host aliases don't emit conflicting CNAMEs for the same name.
+  core_dns_names: set[str] = set()
+  if 'ns' in cfg:
+    core_dns_names.add('ns')
+  if 'mail' in cfg:
+    core_dns_names.add('mail')
+
+  escaped_domain = re.escape(cfg['domain']).replace('\\', '\\\\')
+  routeros_domain_regex = f'(^|\\\\.){escaped_domain}\\$'
+
   cfg.update({
     'home': pathlib.Path.home(),
     'network': network,
     'vlans': vlans,
+    'routeros_domain_regex': routeros_domain_regex,
+    'core_dns_names': core_dns_names,
   })
   return cfg
 
@@ -399,7 +418,7 @@ def main(args: argparse.Namespace) -> int:
   num_diffs = 0
 
   for tmpl, (output_base, body) in outputs.items():
-    output = os.path.join(args.temp, output_base)
+    output = os.path.join(args.out, output_base)
     final_output = os.path.join(args.root, output_base)
     if args.print:
       print('::::::::::::::')
